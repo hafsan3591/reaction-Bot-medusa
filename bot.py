@@ -72,6 +72,7 @@ def load_db():
     DB.setdefault("paused", False)
     DB.setdefault("warns", {})
     DB.setdefault("admins", [])
+    DB.setdefault("sent", [])  # [chat, message_id, time] to delete after 24h
     DB.setdefault("gap", 10)  # minutes between two scheduled messages in a chat
 
 
@@ -265,6 +266,31 @@ def promo_keyboard():
     return [[btn("➕ Add Reaction Bot", url=url, style="success")]]
 
 
+DELETE_AFTER = 24 * 60 * 60
+
+
+def track(chat_key, res, now=None):
+    if res.get("ok"):
+        with lock:
+            DB["sent"].append([str(chat_key), res["result"]["message_id"], int(now or time.time())])
+            save()
+
+
+def cleanup(now=None, limit=20):
+    """Delete the bot's scheduled and broadcast messages older than 24 hours."""
+    now = now or time.time()
+    with lock:
+        old = [x for x in DB["sent"] if now - x[2] >= DELETE_AFTER][:limit]
+    for item in old:
+        res = api("deleteMessage", chat_id=int(item[0]), message_id=item[1])
+        if not res.get("ok") and res.get("error_code") in (0, 429):
+            continue  # network or rate limit: try again later
+        with lock:
+            if item in DB["sent"]:
+                DB["sent"].remove(item)
+                save()
+
+
 def scheduler_tick(now=None):
     now = now or time.time()
     with lock:
@@ -272,6 +298,8 @@ def scheduler_tick(now=None):
             return
         jobs = []
         for key, chat in DB["chats"].items():
+            if chat.get("muted"):  # /broadcast_all_off
+                continue
             due = []  # (how late, auto or None for promo)
             if chat["allowed"]:
                 for auto in DB["autos"]:
@@ -308,6 +336,7 @@ def scheduler_tick(now=None):
                         save()
                 if old:  # keep the group clean: remove the previous promo
                     api("deleteMessage", chat_id=int(key), message_id=old)
+        track(key, res, now)
         if not res.get("ok"):
             log.warning("schedule %s: %s", key, res.get("description"))
             if gone(res):
@@ -325,6 +354,7 @@ def hold_after_start():
 def scheduler():
     while not stop.wait(5):
         try:
+            cleanup()
             scheduler_tick()
         except Exception:
             log.exception("scheduler")
@@ -348,6 +378,11 @@ HELP = """💎 <b>REACTION BOT — ব্যবহার বিধি</b>
 /reaction_auto_message_allow — <b>গ্রুপে</b> লিখলে অনুমতি
 /reaction_auto_message_disallow — <b>গ্রুপে</b> বন্ধ
 /promo on | off — ৪০ মিনিটের প্রোমো (সব গ্রুপে)
+
+<b>🔕 গ্রুপে বন্ধ/চালু</b> (গ্রুপ Admin)
+/broadcast_all_off — অটো, প্রোমো, ব্রডকাস্ট সব বন্ধ
+/broadcast_all_on — আবার চালু
+🧹 বটের অটো, প্রোমো ও ব্রডকাস্ট মেসেজ ২৪ ঘন্টা পরে ডিলিট হয়
 
 <b>📣 ব্রডকাস্ট</b> (বটের ইনবক্সে)
 /broadcast — যেকোনো মেসেজ/ভিডিও সব গ্রুপে
@@ -407,18 +442,19 @@ def finish_buttons(uid, kb):
              [[btn("✅ Save", "save", style="success"), btn("❌ Cancel", "cancel", style="danger")]])
     else:
         s["step"] = "confirm"
-        send(uid, "👆 প্রিভিউ\n📣 <b>%d</b> টি গ্রুপ/চ্যানেলে যাবে।" % len(DB["chats"]),
+        send(uid, "👆 প্রিভিউ\n📣 <b>%d</b> টি গ্রুপ/চ্যানেলে যাবে।" % sum(not c.get("muted") for c in DB["chats"].values()),
              [[btn("🚀 Send", "bsend", style="success"), btn("❌ Cancel", "cancel", style="danger")]])
 
 
 def do_broadcast(uid, source, kb):
     with lock:
-        targets = list(DB["chats"])
+        targets = [k for k, c in DB["chats"].items() if not c.get("muted")]
     ok = fail = 0
     for key in targets:
         if stop.is_set():
             break
         res = copy_to(int(key), source, kb)
+        track(key, res)
         if res.get("ok"):
             ok += 1
         else:
@@ -873,7 +909,17 @@ def on_update(update):
             send(chat["id"], PROMO_TEXT, promo_keyboard())
         return
 
-    if cmd in MOD_RIGHTS and "channel_post" not in update:
+    if cmd in ("broadcast_all_off", "broadcast_all_on"):
+        if "channel_post" in update or may_moderate(msg, "can_restrict_members"):
+            off = cmd.endswith("_off")
+            with lock:
+                DB["chats"][str(chat["id"])]["muted"] = off
+                save()
+            send(chat["id"], "🔕 এখানে বটের অটো মেসেজ, প্রোমো ও ব্রডকাস্ট বন্ধ।\nচালু করতে /broadcast_all_on"
+                 if off else "🔔 আবার চালু হলো।")
+        else:
+            send(chat["id"], "⛔ শুধু গ্রুপ Admin এটা করতে পারবে।")
+    elif cmd in MOD_RIGHTS and "channel_post" not in update:
         moderate(msg, cmd, arg)
     elif cmd and admin:
         admin_command(chat["id"], uid, cmd, arg, msg)
