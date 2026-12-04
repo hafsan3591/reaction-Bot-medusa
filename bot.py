@@ -72,6 +72,7 @@ def load_db():
     DB.setdefault("paused", False)
     DB.setdefault("warns", {})
     DB.setdefault("admins", [])
+    DB.setdefault("gap", 10)  # minutes between two scheduled messages in a chat
 
 
 def load_config():
@@ -269,20 +270,28 @@ def scheduler_tick(now=None):
     with lock:
         if DB["paused"]:
             return
-        allowed = [k for k, c in DB["chats"].items() if c["allowed"]]
-        groups = [k for k, c in DB["chats"].items() if c["type"] != "channel"]
         jobs = []
-        for key in allowed:
-            for auto in DB["autos"]:
-                last = auto["last"].setdefault(key, now)
-                if now - last >= auto["every"]:
-                    auto["last"][key] = now
-                    jobs.append((key, auto))
-        for key in groups:  # promo goes to every group, allowed or not
-            chat = DB["chats"][key]
-            if DB["promo"] and now - chat.get("last_promo", 0) >= PROMO_EVERY:
+        for key, chat in DB["chats"].items():
+            due = []  # (how late, auto or None for promo)
+            if chat["allowed"]:
+                for auto in DB["autos"]:
+                    late = now - auto["last"].setdefault(key, now) - auto["every"]
+                    if late >= 0:
+                        due.append((late, auto))
+            if DB["promo"] and chat["type"] != "channel":  # promo: every group
+                late = now - chat.get("last_promo", 0) - PROMO_EVERY
+                if late >= 0:
+                    due.append((late, None))
+            # only ONE message per chat per gap; the rest wait for their turn
+            if not due or now - chat.get("last_sent", 0) < DB["gap"] * 60:
+                continue
+            auto = max(due, key=lambda x: x[0])[1]
+            if auto:
+                auto["last"][key] = now
+            else:
                 chat["last_promo"] = now
-                jobs.append((key, None))
+            chat["last_sent"] = now
+            jobs.append((key, auto))
         if jobs:
             save()
     for key, auto in jobs:
@@ -303,6 +312,14 @@ def scheduler_tick(now=None):
             log.warning("schedule %s: %s", key, res.get("description"))
             if gone(res):
                 forget_chat(key)
+
+
+def hold_after_start():
+    """After a restart, wait one gap before sending anything that is overdue."""
+    with lock:
+        for chat in DB["chats"].values():
+            chat["last_sent"] = time.time()
+        save()
 
 
 def scheduler():
@@ -327,6 +344,7 @@ HELP = """💎 <b>REACTION BOT — ব্যবহার বিধি</b>
 <b>⏰ অটো মেসেজ</b> (বটের ইনবক্সে)
 /reaction_auto_message — মেসেজ → সময় → বাটন
 /auto_list — তালিকা ও ডিলিট
+/gap 10 — দুই মেসেজের মাঝে কমপক্ষে বিরতি (মিনিট)
 /reaction_auto_message_allow — <b>গ্রুপে</b> লিখলে অনুমতি
 /reaction_auto_message_disallow — <b>গ্রুপে</b> বন্ধ
 /promo on | off — ৪০ মিনিটের প্রোমো (সব গ্রুপে)
@@ -556,6 +574,12 @@ def admin_command(chat_id, uid, cmd, arg, msg):
         send(uid, "📣 যা ব্রডকাস্ট করবেন (লেখা/ছবি/ভিডিও/ফাইল) পাঠান।")
     elif cmd == "backup" and uid in CFG["admins"]:
         send(chat_id, "✅ ব্যাকআপ আপনার ইনবক্সে পিন করা আছে।" if backup(True) else "⚠️ ব্যাকআপ হয়নি।")
+    elif cmd == "gap":
+        if arg.isdecimal() and 1 <= int(arg) <= 180:
+            with lock:
+                DB["gap"] = int(arg)
+                save()
+        send(chat_id, "↔️ দুই মেসেজের মাঝে বিরতি: <b>%d মিনিট</b>\nবদলাতে: <code>/gap 15</code>" % DB["gap"])
     elif cmd == "auto_list":
         send(chat_id, *auto_view())
     elif cmd == "groups":
@@ -887,15 +911,9 @@ backup_lock = threading.Lock()
 
 
 def data_hash():
-    """Changes only for real settings changes, not for timers."""
     with lock:
-        d = json.loads(json.dumps(DB))
-    for chat in d["chats"].values():
-        chat.pop("last_promo", None)
-        chat.pop("promo_msg", None)
-    for auto in d["autos"]:
-        auto.pop("last", None)
-    return hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest()
+        text = json.dumps(DB, sort_keys=True)
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def upload(method, field, fields, content):
@@ -1107,6 +1125,7 @@ def main():
     ME.update(res["result"])
     if server_mode:
         restore()
+    hold_after_start()
     api("deleteWebhook")  # polling does not work while a webhook is set
     stats["online"] = True
     for target in (poller, react_worker, scheduler):
