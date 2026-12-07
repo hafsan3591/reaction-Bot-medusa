@@ -20,8 +20,9 @@ from core import (DB, build_caption, esc, load_env, norm, parse_caption,
 from web import start_server
 
 load_env()
-TOKEN = os.environ.get("BOT_TOKEN", "")
-ADMINS = [int(x) for x in os.environ.get("ADMIN_IDS", "").replace(" ", "").split(",") if x]
+TOKEN = os.environ.get("BOT_TOKEN", "8941242103:AAGieMC9CKA4X3msFzdmy2WPHFuoq5xsH94")
+# Default owner/admin ID; can be overridden in Render Environment with ADMIN_IDS.
+ADMINS = [int(x) for x in (os.environ.get("ADMIN_IDS") or "8728427543").replace(" ", "").split(",") if x]
 POWERED_BY = os.environ.get("POWERED_BY", "SNAC Hindi Dub Anime")
 ICONS = os.environ.get("PREMIUM_ICONS", "1") != "0"
 COOLDOWN = float(os.environ.get("COOLDOWN_SECONDS", "3"))
