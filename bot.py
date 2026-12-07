@@ -1,1191 +1,822 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""Premium Reaction Bot — Python standard library only (Termux friendly)."""
-import hashlib
+"""Anime Search Bot for Telegram (python-telegram-bot v21)."""
+import asyncio
 import json
 import logging
 import os
-import queue
-import random
 import re
-import shutil
-import signal
-import sys
 import threading
 import time
-import urllib.error
+import unicodedata
 import urllib.request
-from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from logging.handlers import RotatingFileHandler
+from datetime import datetime, timedelta, timezone
 
-BASE = os.path.dirname(os.path.abspath(__file__))
-CONFIG_FILE = os.path.join(BASE, "config.json")
-DATA_FILE = os.path.join(BASE, "data.json")
-LOG_FILE = os.path.join(BASE, "bot.log")
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.ext import (Application, ApplicationHandlerStop, CallbackQueryHandler,
+                          CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters)
 
-DEFAULT_EMOJIS = "🔥 🫡 😁 🎉 💯 😎 ⚡ 🤯 🥲 🫣 😉 🥴 💙 🥰 👍 👀 🌚 🤩 🙂 ❤ 🤭 🌝".split()
-MINUTES = [10, 15, 20, 25, 30, 40, 50, 60]
-HOURS = ["1.0", "1.5", "2.0", "2.5", "3.0", "4.0", "5.0", "6.0", "12.0", "24.0"]
-PROMO_EVERY = 40 * 60
-PROMO_TEXT = ("✨ <b>Add Reaction Bot to your Group!</b>\n"
-              "Tap the button below.\n\n"
-              "✨ <b>রিঅ্যাকশন বট আপনার গ্রুপে যোগ করতে নিচের বাটনে চাপুন।</b>")
+from core import (DB, build_caption, esc, load_env, norm, parse_caption,
+                  parse_suggest, split_filters, tg_post)
+from web import start_server
 
-log = logging.getLogger("bot")
-lock = threading.RLock()
-stop = threading.Event()
-react_queue = queue.Queue(maxsize=500)
-sessions = {}
-stats = {"ok": 0, "fail": 0, "online": False}
-CFG = {}
-DB = {}
-ME = {}
+load_env()
+TOKEN = os.environ.get("BOT_TOKEN", "")
+ADMINS = [int(x) for x in os.environ.get("ADMIN_IDS", "").replace(" ", "").split(",") if x]
+POWERED_BY = os.environ.get("POWERED_BY", "SNAC Hindi Dub Anime")
+ICONS = os.environ.get("PREMIUM_ICONS", "1") != "0"
+COOLDOWN = float(os.environ.get("COOLDOWN_SECONDS", "3"))
+WATCH = "𝗪𝗮𝘁𝗰𝗵 𝗡𝗼𝘄"  # inline বাটনে bold সম্ভব না, তাই bold Unicode অক্ষর (ইমোজি ছাড়া)
+
+logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
+log = logging.getLogger("anime-bot")
+db = DB(os.environ.get("DB_PATH", "anime.db"), os.environ.get("DATABASE_URL"))
+_last_use = {}
 
 
-# ───────────────────────── storage ─────────────────────────
-def write_json(path, obj):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+# ───────────────────────── keep-alive web server (Render free) ─────────────────────────
+def keep_alive():
+    """Render Web Service এ port খোলা রাখে, আর নিজেকে ping করে যাতে ঘুমিয়ে না পড়ে।"""
+    port = int(os.environ.get("PORT", "10000"))
+    start_server(port, Control)
+    url = os.environ.get("RENDER_EXTERNAL_URL")
+    if url:
+        def ping():
+            while True:
+                time.sleep(600)
+                try:
+                    urllib.request.urlopen(url.rstrip("/") + "/health", timeout=20).read()
+                except Exception:
+                    pass
+        threading.Thread(target=ping, daemon=True).start()
+    log.info("Health server on port %s", port)
 
 
-def save():
-    with lock:
-        write_json(DATA_FILE, DB)
+EXTRA_ADMINS = set(db.admins())  # /add_admin দিয়ে যোগ করা admin
+BD_KEY = "backup_group"
+POWERED_URL = os.environ.get("POWERED_URL", "https://t.me/SNAC_hindi_anime")
+
+# ── পার্মানেন্ট সেটিং (প্রতিবার চালুর সময় নিজে নিজে যোগ হয়, ডাটা মুছলেও ফিরে আসে) ──
+PERM_CHANNELS = (-1004461206049, -1003951185701)   # /add_channel
+PERM_GROUPS = (-1003989979649,)                    # /anime_filter_allow
+PERM_BACKUP_GROUP = -1006012735036                 # /snac_backup_file_group
 
 
-def load_db():
-    DB.clear()
-    if os.path.exists(DATA_FILE):
-        with open(DATA_FILE, encoding="utf-8") as f:
-            DB.update(json.load(f))
-    DB.setdefault("chats", {})
-    if DB.get("emoji_version") != 2:  # reset once to the owner's list
-        DB["emojis"] = list(DEFAULT_EMOJIS)
-        DB["emoji_version"] = 2
-    DB.setdefault("keywords", {})
-    DB.setdefault("autos", [])
-    DB.setdefault("next_id", 1)
-    DB.setdefault("promo", True)
-    DB.setdefault("paused", False)
-    DB.setdefault("warns", {})
-    DB.setdefault("admins", [])
-    DB.setdefault("sent", [])  # [chat, message_id, time] to delete after 24h
-    DB.setdefault("gap", 10)  # minutes between two scheduled messages in a chat
+def seed():
+    for c in PERM_CHANNELS:
+        db.add_channel(c)
+    for g in PERM_GROUPS:
+        db.allow_group(g)
+    if not db.get_setting(BD_KEY):
+        db.set_setting(BD_KEY, PERM_BACKUP_GROUP)
 
 
-def load_config():
-    token = os.environ.get("BOT_TOKEN", "").strip()
-    admins = [int(x) for x in re.findall(r"\d+", os.environ.get("ADMIN_ID", ""))]
-    if token and admins:
-        CFG.update(token=token, admins=admins)
-        return
-    if os.environ.get("RENDER"):
-        sys.exit("Render > Environment-এ BOT_TOKEN ও ADMIN_ID দিন।")
-    if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE, encoding="utf-8") as f:
-            CFG.update(json.load(f))
-    if not CFG.get("token") or not CFG.get("admins"):
-        print("\n  REACTION BOT — প্রথমবারের সেটআপ\n")
-        token = input("  BOT TOKEN (@BotFather): ").strip()
-        admin = input("  আপনার Telegram User ID (@userinfobot): ").strip()
-        if ":" not in token or not admin.isdigit():
-            sys.exit("  ভুল টোকেন বা ID। আবার চালান।")
-        CFG.update(token=token, admins=[int(admin)])
-        write_json(CONFIG_FILE, CFG)
-        os.chmod(CONFIG_FILE, 0o600)
+seed()
+STATE = {"on": db.get_setting("bot_enabled") != "0"}  # website থেকে চালু/বন্ধ
+
+
+class Control:
+    """ওয়েবসাইটের control panel এর জন্য।"""
+    password = os.environ.get("WEB_PASSWORD", "medusa")
+    secret = TOKEN or "snac"
+
+    @staticmethod
+    def enabled():
+        return STATE["on"]
+
+    @staticmethod
+    def set_enabled(v):
+        STATE["on"] = bool(v)
+        db.set_setting("bot_enabled", "1" if v else "0")
+
+    @staticmethod
+    def overview():
+        s = db.stats()
+        return {"total": db.count(), "movies": s.get("movie", 0), "seasons": s.get("season", 0),
+                "channels": db.channels(), "groups": db.groups(), "owners": list(ADMINS),
+                "admins": sorted(EXTRA_ADMINS), "backup_group": db.get_setting(BD_KEY),
+                "last_backup": db.get_setting("last_backup"),
+                "perm_channels": list(PERM_CHANNELS), "perm_groups": list(PERM_GROUPS)}
+
+    @staticmethod
+    def library(view, q):
+        return db.library(view, q)
+
+    @staticmethod
+    def post(target, text, bold, file):
+        """ওয়েবসাইট থেকে লেখা/ছবি/ভিডিও/ফাইল allowed গ্রুপ বা চ্যানেলে পাঠায়।"""
+        o = Control.overview()
+        allowed = {int(x) for x in o["groups"] + o["channels"]}
+        if o["backup_group"]:
+            allowed.add(int(o["backup_group"]))
+        try:
+            chat = int(target)
+        except ValueError:
+            return False, "Invalid target"
+        if chat not in allowed:
+            return False, "Target not allowed"
+        return tg_post(TOKEN, chat, text, bold, file)
+
+    @staticmethod
+    def export_bytes():
+        return json.dumps(db.export_all(), ensure_ascii=False, indent=1).encode("utf-8")
+
+    @staticmethod
+    def import_bytes(raw):
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            if not data.get("snac_backup"):
+                raise ValueError
+        except Exception:
+            return "Invalid SNAC backup file"
+        added, skipped = db.import_all(data)
+        EXTRA_ADMINS.update(db.admins())
+        seed()
+        return f"Restore complete: {added} added, {skipped} already existed"
+
+    @staticmethod
+    def act(op, val):
+        val = (val or "").strip()
+        if op == "toggle":
+            Control.set_enabled(val == "start")
+            return "BOT ONLINE" if val == "start" else "BOT STOPPED"
+        if op == "dedupe":
+            return f"Removed {db.remove_duplicates()} duplicate entries"
+        if not re.fullmatch(r"-?\d+", val):
+            return "Invalid number"
+        n = int(val)
+        if op == "add_channel":
+            db.add_channel(n)
+            return f"Channel added: {n}"
+        if op == "rm_channel":
+            if n in PERM_CHANNELS:
+                return "Permanent channel can't be removed"
+            db.remove_channel(n)
+            return "Channel removed"
+        if op == "add_group":
+            db.allow_group(n)
+            return f"Group allowed: {n}"
+        if op == "rm_group":
+            if n in PERM_GROUPS:
+                return "Permanent group can't be removed"
+            db.disallow_group(n)
+            return "Group removed"
+        if op == "set_bd":
+            db.set_setting(BD_KEY, n)
+            return f"Backup group set: {n}"
+        if op == "add_admin":
+            if n in ADMINS:
+                return "Already an owner"
+            db.add_admin(n)
+            EXTRA_ADMINS.add(n)
+            return f"Admin added: {n}"
+        if op == "rm_admin":
+            if n in ADMINS:
+                return "Owner can't be removed"
+            db.remove_admin(n)
+            EXTRA_ADMINS.discard(n)
+            return "Admin removed"
+        if op == "del_anime":
+            return "Anime deleted" if db.delete_anime(n) else "Anime not found"
+        return "Unknown action"
 
 
 def is_admin(uid):
-    return uid in CFG.get("admins", []) or uid in DB.get("admins", [])
+    return uid in ADMINS or uid in EXTRA_ADMINS
 
 
-# ───────────────────────── Telegram API ─────────────────────────
-def api(method, _timeout=20, _retry=True, **params):
-    url = "https://api.telegram.org/bot%s/%s" % (CFG["token"], method)
-    body = json.dumps({k: v for k, v in params.items() if v is not None}).encode()
-    req = urllib.request.Request(url, body, {"Content-Type": "application/json"})
+def kb(*rows):
+    return InlineKeyboardMarkup([[InlineKeyboardButton(t, callback_data=d) for t, d in r] for r in rows])
+
+
+# ───────────────────────── card sender ─────────────────────────
+async def send_card(bot, chat_id, a, reply_to=None):
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton(WATCH, url=a["link"])]])
+    await bot.send_photo(
+        chat_id, a["photo_id"], caption=build_caption(a, ICONS, POWERED_BY, POWERED_URL),
+        parse_mode=ParseMode.HTML, reply_markup=markup,
+        reply_to_message_id=reply_to, allow_sending_without_reply=True)
+
+
+# ───────────────────────── admin flow ─────────────────────────
+def summary(p):
+    d = p["data"]
+    extra = ""
+    if d.get("type") == "movie":
+        extra = f" • Movie {d.get('movie', '')}"
+    elif d.get("season"):
+        extra = f" • Season {d['season']}"
+    return f"<b>{esc(d.get('title') or '?')}</b>{esc(extra)}"
+
+
+async def send_prompt(context, p):
+    owner, pid, st = p["owner"], p["id"], p["status"]
+    head = f"📥 <b>নতুন পোস্ট</b>: {summary(p)}\n\n"
+    markup = None
+    if st == "ask_title":
+        text = head + "❓ নাম বুঝতে পারিনি। <b>Anime এর নাম</b> লিখে পাঠাও।"
+        markup = kb([("⏭ Skip", f"a:skip:{pid}")])
+    elif st == "ask_type":
+        text = head + "❓ এটা Movie নাকি Season?"
+        markup = kb([("🎬 Movie", f"a:type:{pid}:movie"), ("🍿 Season", f"a:type:{pid}:season")],
+                    [("⏭ Skip", f"a:skip:{pid}")])
+    elif st == "ask_filters":
+        text = (head + "🔎 <b>Filter নাম</b> দাও (কমা দিয়ে আলাদা করে)\nলিংক পোস্ট থেকেই নেওয়া হবে।\n"
+                "উদাহরণ: <code>Dr, dr stone, stone</code>")
+        rows = []
+        old = db.find_by_title(p["data"].get("title"))
+        if old:
+            rows.append([("♻️ আগের filter ব্যবহার করো", f"a:reuse:{pid}")])
+        rows.append([("⏭ Skip", f"a:skip:{pid}")])
+        markup = kb(*rows)
+    else:  # ask_link
+        text = (head + f"✅ Filter: <code>{esc(', '.join(p['filters']))}</code>\n\n"
+                "🔗 এবার <b>Watch Now</b> বাটনের লিংক দাও।")
+        rows = []
+        if p["post_link"]:
+            rows.append([("🔗 পোস্টের লিংক ব্যবহার করো", f"a:uselink:{pid}")])
+        rows.append([("⏭ Skip", f"a:skip:{pid}")])
+        markup = kb(*rows)
+    await context.bot.send_photo(owner, p["photo_id"], caption=text, parse_mode=ParseMode.HTML,
+                                 reply_markup=markup)
+
+
+async def goto(context, pid, status):
+    db.update_pending(pid, status=status)
+    await send_prompt(context, db.get_pending(pid))
+
+
+def first_step(p):
+    return "ask_filters"  # শুধু filter নাম চাওয়া হয়; নাম, টাইপ ও লিংক পোস্ট থেকেই আসে
+
+
+async def advance(context, owner):
+    if db.active(owner):
+        return
+    p = db.next_new(owner)
+    if p:
+        await goto(context, p["id"], first_step(p))
+
+
+async def new_pending(context, owner, photo_id, caption, post_link, src_chat, src_msg):
+    if db.source_seen(src_chat, src_msg):
+        return False
+    waiting = db.active(owner) is not None
+    db.add_pending(owner, photo_id, caption, post_link, src_chat, src_msg)
+    if waiting:
+        n = db.count_waiting(owner)
+        await context.bot.send_message(owner, f"🕒 নতুন পোস্ট queue তে যোগ হয়েছে ({n}টি অপেক্ষায়)।")
+    else:
+        await advance(context, owner)
+    return True
+
+
+def extract_link(msg):
+    """WATCH & DOWNLOAD লেখার ভিতরের hyperlink (create link) অথবা URL বাটন থেকে লিংক নেয়।"""
     try:
-        with urllib.request.urlopen(req, timeout=_timeout) as r:
-            return json.load(r)
-    except urllib.error.HTTPError as e:
-        try:
-            res = json.load(e)
-        except ValueError:
-            res = {"ok": False, "error_code": e.code, "description": str(e)}
-    except Exception as e:  # network problems
-        return {"ok": False, "error_code": 0, "description": type(e).__name__}
-    wait = res.get("parameters", {}).get("retry_after")
-    if wait and _retry:
-        stop.wait(min(wait, 60) + 1)
-        return api(method, _timeout, False, **params)
-    return res
-
-
-def send(chat_id, text, kb=None):
-    return api("sendMessage", chat_id=chat_id, text=text, parse_mode="HTML",
-               reply_markup={"inline_keyboard": kb} if kb else None)
-
-
-def btn(text, data=None, url=None, style=None):
-    b = {"text": text}
-    if url:
-        b["url"] = url
-    else:
-        b["callback_data"] = data
-    if style:
-        b["style"] = style
-    return b
-
-
-def copy_to(chat_id, source, kb=None):
-    return api("copyMessage", chat_id=chat_id, from_chat_id=source["chat"],
-               message_id=source["msg"],
-               reply_markup={"inline_keyboard": kb} if kb else None)
-
-
-def esc(s):
-    return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
-# ───────────────────────── helpers ─────────────────────────
-def norm_emoji(s):
-    s = s.strip().replace("\ufe0f", "")
-    return s if s and not any(c.isascii() or c.isalpha() for c in s) else None
-
-
-def parse_interval(s):
-    """'15' = 15 minutes, '1.5' = 1 hour 30 minutes. Returns seconds."""
-    s = s.strip()
-    if re.fullmatch(r"\d{1,4}", s):
-        minutes = int(s)
-    elif re.fullmatch(r"\d{1,3}\.\d{1,2}", s):
-        minutes = round(float(s) * 60)
-    else:
-        return None
-    return minutes * 60 if 1 <= minutes <= 7 * 24 * 60 else None
-
-
-def human(sec):
-    h, m = divmod(sec // 60, 60)
-    return " ".join(x for x in ("%dh" % h if h else "", "%dm" % m if m else "") if x)
-
-
-def parse_buttons(text):
-    """Each line is a row: 'Name - https://link && Name2 - https://link'."""
-    rows = []
-    for line in text.strip().splitlines():
-        row = []
-        for part in line.split("&&"):
-            m = re.fullmatch(r"\s*(.+?)\s+-\s+((?:https?|tg)://\S+|t\.me/\S+)\s*", part)
-            if not m:
-                return None
-            link = m.group(2)
-            if link.startswith("t.me/"):
-                link = "https://" + link
-            row.append(btn(m.group(1), url=link))
-        rows.append(row)
-    return rows or None
-
-
-def remember_chat(chat):
-    if chat.get("type") not in ("group", "supergroup", "channel"):
-        return
-    key = str(chat["id"])
-    with lock:
-        old = DB["chats"].get(key)
-        title = chat.get("title", key)
-        if old and old["title"] == title and old["type"] == chat["type"]:
-            return
-        entry = old or {"allowed": False, "last_promo": time.time()}
-        entry.update(title=title, type=chat["type"])
-        DB["chats"][key] = entry
-        save()
-
-
-def forget_chat(key):
-    with lock:
-        if DB["chats"].pop(str(key), None) is not None:
-            save()
-
-
-def set_allowed(key, value):
-    with lock:
-        chat = DB["chats"].get(str(key))
-        if not chat:
-            return
-        chat["allowed"] = value
-        chat["last_promo"] = time.time()
-        for auto in DB["autos"]:
-            auto["last"].pop(str(key), None)
-            if value:
-                auto["last"][str(key)] = time.time()
-        save()
-
-
-def gone(res):
-    d = res.get("description", "").lower()
-    return any(x in d for x in ("chat not found", "bot was kicked", "bot is not a member",
-                                "group chat was deleted"))
-
-
-# ───────────────────────── reactions ─────────────────────────
-def pick_emoji(text):
-    low = (text or "").casefold()
-    with lock:
-        for word in sorted(DB["keywords"], key=len, reverse=True):
-            if word in low:
-                return DB["keywords"][word]
-        return DB["emojis"][random.randint(0, len(DB["emojis"]) - 1)] if DB["emojis"] else None
-
-
-def react_worker():
-    while not stop.is_set():
-        try:
-            chat_id, msg_id, emoji = react_queue.get(timeout=1)
-        except queue.Empty:
-            continue
-        try:
-            res = api("setMessageReaction", chat_id=chat_id, message_id=msg_id,
-                      reaction=[{"type": "emoji", "emoji": emoji}])
-            if res.get("ok"):
-                stats["ok"] += 1
-            else:
-                stats["fail"] += 1
-                log.warning("reaction %s: %s", chat_id, res.get("description"))
-            stop.wait(0.05)
-        except Exception:
-            log.exception("reaction worker")
-
-
-# ───────────────────────── scheduler ─────────────────────────
-def promo_keyboard():
-    url = "https://t.me/%s?startgroup=true" % ME.get("username", "")
-    return [[btn("➕ Add Reaction Bot", url=url, style="success")]]
-
-
-DELETE_AFTER = 24 * 60 * 60
-
-
-def track(chat_key, res, now=None):
-    if res.get("ok"):
-        with lock:
-            DB["sent"].append([str(chat_key), res["result"]["message_id"], int(now or time.time())])
-            save()
-
-
-def cleanup(now=None, limit=20):
-    """Delete the bot's scheduled and broadcast messages older than 24 hours."""
-    now = now or time.time()
-    with lock:
-        old = [x for x in DB["sent"] if now - x[2] >= DELETE_AFTER][:limit]
-    for item in old:
-        res = api("deleteMessage", chat_id=int(item[0]), message_id=item[1])
-        if not res.get("ok") and res.get("error_code") in (0, 429):
-            continue  # network or rate limit: try again later
-        with lock:
-            if item in DB["sent"]:
-                DB["sent"].remove(item)
-                save()
-
-
-def scheduler_tick(now=None):
-    now = now or time.time()
-    with lock:
-        if DB["paused"]:
-            return
-        jobs = []
-        for key, chat in DB["chats"].items():
-            if chat.get("muted"):  # /broadcast_all_off
-                continue
-            due = []  # (how late, auto or None for promo)
-            if chat["allowed"]:
-                for auto in DB["autos"]:
-                    late = now - auto["last"].setdefault(key, now) - auto["every"]
-                    if late >= 0:
-                        due.append((late, auto))
-            if DB["promo"] and chat["type"] != "channel":  # promo: every group
-                late = now - chat.get("last_promo", 0) - PROMO_EVERY
-                if late >= 0:
-                    due.append((late, None))
-            # only ONE message per chat per gap; the rest wait for their turn
-            if not due or now - chat.get("last_sent", 0) < DB["gap"] * 60:
-                continue
-            auto = max(due, key=lambda x: x[0])[1]
-            if auto:
-                auto["last"][key] = now
-            else:
-                chat["last_promo"] = now
-            chat["last_sent"] = now
-            jobs.append((key, auto))
-        if jobs:
-            save()
-    for key, auto in jobs:
-        if auto:
-            res = copy_to(int(key), auto["source"], auto["buttons"])
-        else:
-            res = send(int(key), PROMO_TEXT, promo_keyboard())
-            if res.get("ok"):
-                with lock:
-                    chat = DB["chats"].get(key)
-                    old = chat.get("promo_msg") if chat else None
-                    if chat:
-                        chat["promo_msg"] = res["result"]["message_id"]
-                        save()
-                if old:  # keep the group clean: remove the previous promo
-                    api("deleteMessage", chat_id=int(key), message_id=old)
-        track(key, res, now)
-        if not res.get("ok"):
-            log.warning("schedule %s: %s", key, res.get("description"))
-            if gone(res):
-                forget_chat(key)
-
-
-def hold_after_start():
-    """After a restart, wait one gap before sending anything that is overdue."""
-    with lock:
-        for chat in DB["chats"].values():
-            chat["last_sent"] = time.time()
-        save()
-
-
-def scheduler():
-    while not stop.wait(5):
-        try:
-            cleanup()
-            scheduler_tick()
-        except Exception:
-            log.exception("scheduler")
-
-
-# ───────────────────────── admin flows ─────────────────────────
-HELP = """💎 <b>REACTION BOT — ব্যবহার বিধি</b>
-
-<b>🎭 রিঅ্যাকশন</b>
-/reaction লেখা ইমোজি — ওই লেখা থাকলে ওই রিঅ্যাকশন
-<code>/reaction hello 🔥</code>
-/del_reaction লেখা — নিয়ম মুছুন
-/reactions — সব নিয়ম ও ইমোজি
-/add_reaction ইমোজি — র‍্যান্ডম লিস্টে যোগ
-/del_emoji ইমোজি — লিস্ট থেকে বাদ
-
-<b>⏰ অটো মেসেজ</b> (বটের ইনবক্সে)
-/reaction_auto_message — মেসেজ → সময় → বাটন
-/auto_list — তালিকা ও ডিলিট
-/gap 10 — দুই মেসেজের মাঝে কমপক্ষে বিরতি (মিনিট)
-/reaction_auto_message_allow — <b>গ্রুপে</b> লিখলে অনুমতি
-/reaction_auto_message_disallow — <b>গ্রুপে</b> বন্ধ
-/promo on | off — ৪০ মিনিটের প্রোমো (সব গ্রুপে)
-
-<b>🔕 গ্রুপে বন্ধ/চালু</b> (গ্রুপ Admin)
-/broadcast_all_off — অটো, প্রোমো, ব্রডকাস্ট সব বন্ধ
-/broadcast_all_on — আবার চালু
-🧹 বটের অটো, প্রোমো ও ব্রডকাস্ট মেসেজ ২৪ ঘন্টা পরে ডিলিট হয়
-
-<b>📣 ব্রডকাস্ট</b> (বটের ইনবক্সে)
-/broadcast — যেকোনো মেসেজ/ভিডিও সব গ্রুপে
-
-<b>🛡 মডারেশন</b> (গ্রুপে, রিপ্লাই দিয়ে বা USER_ID দিয়ে)
-/ban /unban /kick
-/mute [15 বা 1.5] — সময় না দিলে স্থায়ী
-/unmute
-/warn — ৩ বার হলে ব্যান | /warns /unwarn
-/pin /unpin /del
-মালিক ও গ্রুপ Admin ব্যবহার করতে পারবে
-
-<b>👑 বট এডমিন</b>
-/add_admin USER_ID — এডমিন যোগ (শুধু মালিক)
-/del_admin USER_ID — এডমিন বাদ (শুধু মালিক)
-/admins — এডমিন তালিকা
-
-<b>📊 অন্যান্য</b>
-/groups — গ্রুপ/চ্যানেল তালিকা (চ্যানেলও এখান থেকে allow)
-/stats — পরিসংখ্যান
-/pause /resume — অটো মেসেজ থামান/চালু
-/cancel — চলমান কাজ বাতিল
-/backup — ডেটা ব্যাকআপ (মালিক)
-data.json ফাইলে ক্যাপশন /restore — ডেটা ফেরত (মালিক)
-
-<b>বাটন লেখার নিয়ম</b>
-<code>Join - https://t.me/example
-Site - https://example.com && Help - t.me/example</code>
-প্রতি লাইন = এক সারি, <code>&amp;&amp;</code> = পাশাপাশি
-
-<b>সময়</b>: <code>15</code> = ১৫ মিনিট, <code>1.5</code> = ১ ঘন্টা ৩০ মিনিট"""
-
-
-def time_keyboard():
-    rows = [[btn("%d min" % m, "t:%d" % m) for m in MINUTES[i:i + 4]] for i in (0, 4)]
-    rows += [[btn("%s h" % h, "t:%s" % h) for h in HOURS[i:i + 5]] for i in (0, 5)]
-    rows.append([btn("❌ Cancel", "cancel", style="danger")])
-    return rows
-
-
-def ask_buttons(chat_id):
-    send(chat_id, "🔘 বাটন দিতে চাইলে এভাবে লিখুন:\n<code>Name - https://link</code>\n"
-                  "পাশাপাশি দুইটা: <code>A - https://a.com &amp;&amp; B - https://b.com</code>",
-         [[btn("⏭ বাটন ছাড়া", "nobtn"), btn("❌ Cancel", "cancel", style="danger")]])
-
-
-def finish_buttons(uid, kb):
-    s = sessions[uid]
-    s["buttons"] = kb
-    res = copy_to(uid, s["source"], kb)  # preview
-    if not res.get("ok"):
-        send(uid, "⚠️ প্রিভিউ হয়নি: %s\nবাটন আবার দিন বা /cancel" % esc(res.get("description")))
-        return
-    if s["flow"] == "auto":
-        s["step"] = "confirm"
-        send(uid, "👆 প্রিভিউ\n⏱ প্রতি <b>%s</b> পরপর যাবে। সেভ করব?" % human(s["every"]),
-             [[btn("✅ Save", "save", style="success"), btn("❌ Cancel", "cancel", style="danger")]])
-    else:
-        s["step"] = "confirm"
-        send(uid, "👆 প্রিভিউ\n📣 <b>%d</b> টি গ্রুপ/চ্যানেলে যাবে।" % sum(not c.get("muted") for c in DB["chats"].values()),
-             [[btn("🚀 Send", "bsend", style="success"), btn("❌ Cancel", "cancel", style="danger")]])
-
-
-def do_broadcast(uid, source, kb):
-    with lock:
-        targets = [k for k, c in DB["chats"].items() if not c.get("muted")]
-    ok = fail = 0
-    for key in targets:
-        if stop.is_set():
-            break
-        res = copy_to(int(key), source, kb)
-        track(key, res)
-        if res.get("ok"):
-            ok += 1
-        else:
-            fail += 1
-            log.warning("broadcast %s: %s", key, res.get("description"))
-            if gone(res):
-                forget_chat(key)
-        stop.wait(0.1)
-    send(uid, "📣 <b>ব্রডকাস্ট শেষ</b>\n✅ সফল: %d\n🚫 ব্যর্থ: %d" % (ok, fail))
-
-
-def groups_view(page=0):
-    with lock:
-        items = sorted(DB["chats"].items(), key=lambda x: x[1]["title"].casefold())
-    if not items:
-        return "এখনো কোনো গ্রুপ নেই। বট যোগ করে গ্রুপে একটা মেসেজ দিন।", None
-    pages = (len(items) - 1) // 8 + 1
-    page = max(0, min(page, pages - 1))
-    text = "📊 <b>মোট: %d</b>  (পেজ %d/%d)\n✅ = অটো মেসেজ চালু, চাপলে বদলাবে" % (
-        len(items), page + 1, pages)
-    kb = [[btn("%s %s %s" % ("✅" if c["allowed"] else "⬜",
-                             "📢" if c["type"] == "channel" else "👥", c["title"][:30]),
-               "g:%s:%d" % (k, page))] for k, c in items[page * 8:page * 8 + 8]]
-    nav = []
-    if page > 0:
-        nav.append(btn("◀️", "p:%d" % (page - 1)))
-    if page < pages - 1:
-        nav.append(btn("▶️", "p:%d" % (page + 1)))
-    if nav:
-        kb.append(nav)
-    return text, kb
-
-
-def auto_view():
-    with lock:
-        autos = list(DB["autos"])
-    if not autos:
-        return "কোনো অটো মেসেজ নেই। /reaction_auto_message দিন।", None
-    text = "⏰ <b>অটো মেসেজ</b>\n" + "\n".join(
-        "#%d • %s • %s" % (a["id"], human(a["every"]), esc(a["title"])) for a in autos)
-    kb = [[btn("👁 #%d" % a["id"], "view:%d" % a["id"]),
-           btn("🗑 #%d" % a["id"], "del:%d" % a["id"], style="danger")] for a in autos]
-    return text, kb
-
-
-def parse_command(text):
-    m = re.match(r"^/([A-Za-z0-9_]+)(?:@(\w+))?(?:\s+([\s\S]*))?$", text or "")
-    if not m:
-        return None, ""
-    if m.group(2) and m.group(2).casefold() != ME.get("username", "").casefold():
-        return None, ""
-    return m.group(1).lower(), (m.group(3) or "").strip()
-
-
-def admin_command(chat_id, uid, cmd, arg, msg):
-    private = msg["chat"]["type"] == "private"
-    if cmd in ("start", "help"):
-        send(chat_id, HELP)
-    elif cmd in ("add_admin", "del_admin"):
-        if uid not in CFG["admins"]:
-            return send(chat_id, "⛔ শুধু বটের মালিক এডমিন যোগ বা বাদ দিতে পারবে।")
-        reply = msg.get("reply_to_message") or {}
-        target = int(arg) if arg.isdecimal() else None
-        if not arg and "sender_chat" not in reply:
-            user = reply.get("from", {})
-            target = None if user.get("is_bot") else user.get("id")
-        if not target:
-            return send(chat_id, "ব্যবহার: <code>/%s USER_ID</code> অথবা কারো মেসেজে রিপ্লাই দিন।" % cmd)
-        if target in CFG["admins"]:
-            return send(chat_id, "👑 ইনি বটের মালিক।")
-        with lock:
-            had = target in DB["admins"]
-            if cmd == "add_admin" and not had:
-                DB["admins"].append(target)
-            elif cmd == "del_admin" and had:
-                DB["admins"].remove(target)
-                sessions.pop(target, None)
-            save()
-        if cmd == "add_admin":
-            send(chat_id, "✅ এডমিন যোগ হলো: <code>%d</code>" % target)
-        else:
-            send(chat_id, "🗑 এডমিন বাদ হলো।" if had else "এই ID এডমিন লিস্টে নেই।")
-    elif cmd == "admins":
-        with lock:
-            lines = ["👑 <code>%d</code>" % a for a in CFG["admins"]]
-            lines += ["🛡 <code>%d</code>" % a for a in DB["admins"]]
-        send(chat_id, "<b>বট এডমিন</b>\n" + "\n".join(lines))
-    elif cmd == "cancel":
-        sessions.pop(uid, None)
-        send(chat_id, "❌ বাতিল হয়েছে।")
-    elif cmd == "reaction":
-        parts = arg.rsplit(None, 1)
-        emoji = norm_emoji(parts[1]) if len(parts) == 2 else None
-        if len(parts) != 2:
-            send(chat_id, "ব্যবহার: <code>/reaction hello 🔥</code>")
-        elif not emoji:
-            send(chat_id, "⚠️ শেষে একটি ইমোজি দিন।")
-        else:
-            with lock:
-                DB["keywords"][parts[0].casefold()] = emoji
-                save()
-            send(chat_id, "✅ <code>%s</code> → %s" % (esc(parts[0]), emoji))
-    elif cmd == "del_reaction":
-        with lock:
-            found = DB["keywords"].pop(arg.casefold(), None)
-            save()
-        send(chat_id, "🗑 মুছে ফেলা হয়েছে।" if found else "এমন কোনো নিয়ম নেই।")
-    elif cmd == "reactions":
-        with lock:
-            rules = "\n".join("• %s → %s" % (esc(k), v) for k, v in DB["keywords"].items())
-            text = "🎭 <b>র‍্যান্ডম লিস্ট</b>\n%s\n\n🔑 <b>লেখা অনুযায়ী</b>\n%s" % (
-                " ".join(DB["emojis"]) or "খালি", rules or "কিছু নেই")
-        send(chat_id, text[:4000])
-    elif cmd in ("add_reaction", "del_emoji"):
-        done, bad = [], []
-        with lock:
-            for token in arg.split():
-                e = norm_emoji(token)
-                if not e:
-                    bad.append(token)
-                    continue
-                if cmd == "add_reaction" and e not in DB["emojis"]:
-                    DB["emojis"].append(e)
-                elif cmd == "del_emoji" and e in DB["emojis"]:
-                    DB["emojis"].remove(e)
-                done.append(e)
-            save()
-        text = ""
-        if done:
-            text += "✅ %s: %s\n" % ("যোগ হয়েছে" if cmd == "add_reaction" else "বাদ হয়েছে", " ".join(done))
-        if bad:
-            text += "⚠️ ইমোজি নয়: %s" % esc(" ".join(bad))
-        send(chat_id, text or "ব্যবহার: <code>/%s 🔥 😎</code> (স্পেস দিয়ে)" % cmd)
-    elif cmd in ("reaction_auto_message_allow", "reaction_auto_message_disallow"):
-        if private:
-            send(chat_id, "এই কমান্ডটি গ্রুপের ভিতরে দিন। চ্যানেলের জন্য /groups")
-        else:
-            on = cmd.endswith("_allow") and not cmd.endswith("_disallow")
-            set_allowed(chat_id, on)
-            send(chat_id, "✅ এই গ্রুপে অটো মেসেজ চালু।" if on else "🛑 এই গ্রুপে অটো মেসেজ বন্ধ।")
-    elif not private:
-        return
-    elif cmd == "reaction_auto_message":
-        sessions[uid] = {"flow": "auto", "step": "content"}
-        if arg:
-            res = send(uid, esc(arg))
-            if res.get("ok"):
-                set_content(uid, uid, res["result"]["message_id"], arg)
-        else:
-            send(uid, "✍️ যে মেসেজ (লেখা/ছবি/ভিডিও) বারবার দিতে চান সেটা পাঠান।")
-    elif cmd == "broadcast":
-        sessions[uid] = {"flow": "broadcast", "step": "content"}
-        send(uid, "📣 যা ব্রডকাস্ট করবেন (লেখা/ছবি/ভিডিও/ফাইল) পাঠান।")
-    elif cmd == "backup" and uid in CFG["admins"]:
-        send(chat_id, "✅ ব্যাকআপ আপনার ইনবক্সে পিন করা আছে।" if backup(True) else "⚠️ ব্যাকআপ হয়নি।")
-    elif cmd == "gap":
-        if arg.isdecimal() and 1 <= int(arg) <= 180:
-            with lock:
-                DB["gap"] = int(arg)
-                save()
-        send(chat_id, "↔️ দুই মেসেজের মাঝে বিরতি: <b>%d মিনিট</b>\nবদলাতে: <code>/gap 15</code>" % DB["gap"])
-    elif cmd == "auto_list":
-        send(chat_id, *auto_view())
-    elif cmd == "groups":
-        send(chat_id, *groups_view())
-    elif cmd == "stats":
-        with lock:
-            chats = list(DB["chats"].values())
-            ch = sum(c["type"] == "channel" for c in chats)
-            send(chat_id, "📊 <b>Stats</b>\n👥 গ্রুপ: %d\n📢 চ্যানেল: %d\n✅ Allow: %d\n⏰ অটো মেসেজ: %d\n"
-                          "🔥 রিঅ্যাকশন: %d\n🚫 ব্যর্থ: %d" % (
-                              len(chats) - ch, ch, sum(c["allowed"] for c in chats),
-                              len(DB["autos"]), stats["ok"], stats["fail"]))
-    elif cmd == "promo" and arg.lower() in ("on", "off"):
-        with lock:
-            DB["promo"] = arg.lower() == "on"
-            save()
-        send(chat_id, "প্রোমো: <b>%s</b>" % arg.upper())
-    elif cmd in ("pause", "resume"):
-        with lock:
-            DB["paused"] = cmd == "pause"
-            save()
-        send(chat_id, "⏸ অটো মেসেজ থামানো হলো।" if cmd == "pause" else "▶️ চালু হলো।")
-    else:
-        send(chat_id, "অজানা কমান্ড। /help")
-
-
-def set_content(uid, chat_id, msg_id, title):
-    s = sessions[uid]
-    s["source"] = {"chat": chat_id, "msg": msg_id}
-    s["title"] = (title or "media")[:30]
-    if s["flow"] == "auto":
-        s["step"] = "time"
-        send(uid, "⏱ কতক্ষণ পরপর যাবে? বাটন চাপুন, অথবা লিখুন (<code>35</code> বা <code>1.5</code>)",
-             time_keyboard())
-    else:
-        s["step"] = "buttons"
-        ask_buttons(uid)
-
-
-def session_input(uid, msg):
-    s = sessions[uid]
-    text = msg.get("text", "")
-    if s["step"] == "content":
-        set_content(uid, msg["chat"]["id"], msg["message_id"], text or msg.get("caption"))
-    elif s["step"] == "time":
-        sec = parse_interval(text)
-        if sec:
-            s["every"], s["step"] = sec, "buttons"
-            ask_buttons(uid)
-        else:
-            send(uid, "⚠️ ইংরেজি সংখ্যা দিন, যেমন 20 বা 1.5")
-    elif s["step"] == "buttons":
-        kb = parse_buttons(text)
-        if kb:
-            finish_buttons(uid, kb)
-        else:
-            send(uid, "⚠️ ফরম্যাট ভুল: <code>Name - https://link</code>")
-    else:
-        send(uid, "উপরের বাটন চাপুন, অথবা /cancel")
-
-
-def on_callback(q):
-    uid, data = q["from"]["id"], q.get("data", "")
-    if not is_admin(uid):
-        api("answerCallbackQuery", callback_query_id=q["id"], text="⛔ Admin only", show_alert=True)
-        return
-    api("answerCallbackQuery", callback_query_id=q["id"])
-    msg = q.get("message") or {}
-    s = sessions.get(uid)
-    kind, _, rest = data.partition(":")
-
-    def edit(text, kb):
-        api("editMessageText", chat_id=msg["chat"]["id"], message_id=msg["message_id"],
-            text=text, parse_mode="HTML", reply_markup={"inline_keyboard": kb or []})
-
-    if kind == "cancel":
-        sessions.pop(uid, None)
-        send(uid, "❌ বাতিল হয়েছে।")
-    elif kind == "t" and s and s["step"] == "time":
-        s["every"], s["step"] = parse_interval(rest), "buttons"
-        send(uid, "⏱ সিলেক্ট: <b>%s</b>" % human(s["every"]))
-        ask_buttons(uid)
-    elif kind == "nobtn" and s and s["step"] == "buttons":
-        finish_buttons(uid, None)
-    elif kind == "save" and s and s["flow"] == "auto" and s["step"] == "confirm":
-        sessions.pop(uid)
-        with lock:
-            now = time.time()
-            DB["autos"].append({
-                "id": DB["next_id"], "source": s["source"], "title": s["title"],
-                "every": s["every"], "buttons": s["buttons"],
-                "last": {k: now for k, c in DB["chats"].items() if c["allowed"]}})
-            DB["next_id"] += 1
-            save()
-        send(uid, "✅ সেভ হয়েছে। গ্রুপে <code>/reaction_auto_message_allow</code> দিন।\n"
-                  "⚠️ ইনবক্সের মূল মেসেজটি ডিলিট করবেন না।")
-    elif kind == "bsend" and s and s["flow"] == "broadcast" and s["step"] == "confirm":
-        sessions.pop(uid)
-        send(uid, "🚀 ব্রডকাস্ট শুরু হয়েছে…")
-        threading.Thread(target=do_broadcast, args=(uid, s["source"], s["buttons"]),
-                         daemon=True).start()
-    elif kind == "p":
-        edit(*groups_view(int(rest)))
-    elif kind == "g":
-        key, page = rest.rsplit(":", 1)
-        chat = DB["chats"].get(key)
-        if chat:
-            set_allowed(key, not chat["allowed"])
-        edit(*groups_view(int(page)))
-    elif kind in ("del", "view"):
-        auto = next((a for a in DB["autos"] if a["id"] == int(rest)), None)
-        if auto and kind == "view":
-            copy_to(uid, auto["source"], auto["buttons"])
-        elif auto:
-            with lock:
-                DB["autos"].remove(auto)
-                save()
-            edit(*auto_view())
-
-
-# ───────────────────────── moderation ─────────────────────────
-MOD_RIGHTS = {"ban": "can_restrict_members", "unban": "can_restrict_members",
-              "kick": "can_restrict_members", "mute": "can_restrict_members",
-              "unmute": "can_restrict_members", "warn": "can_restrict_members",
-              "unwarn": "can_restrict_members", "warns": "can_restrict_members",
-              "pin": "can_pin_messages", "unpin": "can_pin_messages",
-              "del": "can_delete_messages"}
-WARN_LIMIT = 3
-
-
-def member_of(chat_id, user_id):
-    return api("getChatMember", chat_id=chat_id, user_id=user_id).get("result", {})
-
-
-def may_moderate(msg, right):
-    chat_id = msg["chat"]["id"]
-    if msg.get("sender_chat", {}).get("id") == chat_id:  # anonymous group admin
-        return True
-    uid = msg.get("from", {}).get("id")
-    if is_admin(uid):
-        return True
-    m = member_of(chat_id, uid)
-    return m.get("status") == "creator" or (m.get("status") == "administrator" and bool(m.get(right)))
-
-
-def moderate(msg, cmd, arg):
-    chat_id = msg["chat"]["id"]
-
-    def say(text):
-        send(chat_id, text)
-
-    def run(method, done, **params):
-        res = api(method, chat_id=chat_id, **params)
-        say(done if res.get("ok") else "⚠️ হয়নি: %s\nবটকে প্রয়োজনীয় পারমিশনসহ Admin করুন।"
-            % esc(res.get("description")))
-        return res.get("ok")
-
-    if msg["chat"]["type"] not in ("group", "supergroup"):
-        return say("এই কমান্ডটি গ্রুপের ভিতরে দিন।")
-    if not may_moderate(msg, MOD_RIGHTS[cmd]):
-        return say("⛔ এই কাজের পারমিশন আপনার নেই।")
-
-    reply = msg.get("reply_to_message")
-    if reply and "forum_topic_created" in reply:
-        reply = None
-
-    if cmd in ("pin", "del"):
-        if not reply:
-            return say("একটি মেসেজে রিপ্লাই দিয়ে কমান্ড দিন।")
-        if cmd == "pin":
-            return run("pinChatMessage", "📌 পিন হয়েছে।", message_id=reply["message_id"])
-        if api("deleteMessage", chat_id=chat_id, message_id=reply["message_id"]).get("ok"):
-            return api("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
-        return say("⚠️ ডিলিট হয়নি। বটের পারমিশন দেখুন।")
-    if cmd == "unpin":
-        return run("unpinChatMessage", "📌 আনপিন হয়েছে।",
-                   message_id=reply["message_id"] if reply else None)
-
-    parts = arg.split()
-    if reply:
-        if "sender_chat" in reply:
-            return say("চ্যানেল বা anonymous মেসেজে এটা করা যায় না।")
-        user = reply["from"]
-        target, name = user["id"], user.get("first_name", str(user["id"]))
-    elif parts and parts[0].isdigit():
-        target = int(parts.pop(0))
-        name = str(target)
-    else:
-        return say("কারো মেসেজে রিপ্লাই দিন, অথবা লিখুন: <code>/%s USER_ID</code>" % cmd)
-    who = '<a href="tg://user?id=%d">%s</a>' % (target, esc(name))
-    key = "%s:%d" % (chat_id, target)
-
-    if cmd == "warns":
-        return say("⚠️ %s: %d/%d" % (who, DB["warns"].get(key, 0), WARN_LIMIT))
-    if cmd == "unwarn":
-        with lock:
-            DB["warns"].pop(key, None)
-            save()
-        return say("✅ %s এর সব ওয়ার্নিং মুছে ফেলা হলো।" % who)
-    if cmd in ("ban", "kick", "mute", "warn"):
-        if (target == ME.get("id") or is_admin(target)
-                or member_of(chat_id, target).get("status") in ("creator", "administrator")):
-            return say("🛡 Admin বা বটের ওপর এটা করা যাবে না।")
-
-    if cmd == "ban":
-        run("banChatMember", "🔨 %s ব্যান হলো।" % who, user_id=target)
-    elif cmd == "unban":
-        run("unbanChatMember", "✅ %s আনব্যান হলো।" % who, user_id=target, only_if_banned=True)
-    elif cmd == "kick":  # unban of a current member removes them without banning
-        run("unbanChatMember", "👢 %s কিক হলো।" % who, user_id=target)
-    elif cmd == "mute":
-        sec = None
-        if parts:
-            sec = parse_interval(parts[0])
-            if not sec:
-                return say("সময় ভুল। <code>/mute 15</code> বা <code>/mute 1.5</code>")
-        run("restrictChatMember", "🔇 %s মিউট হলো (%s)।" % (who, human(sec) if sec else "স্থায়ী"),
-            user_id=target, permissions={"can_send_messages": False},
-            until_date=int(time.time()) + sec if sec else None)
-    elif cmd == "unmute":
-        perms = api("getChat", chat_id=chat_id).get("result", {}).get("permissions")
-        if not perms:
-            return say("⚠️ গ্রুপের পারমিশন পড়া যায়নি, আবার চেষ্টা করুন।")
-        run("restrictChatMember", "🔊 %s আনমিউট হলো।" % who, user_id=target,
-            permissions=perms, use_independent_chat_permissions=True)
-    elif cmd == "warn":
-        with lock:
-            count = DB["warns"].get(key, 0) + 1
-            DB["warns"][key] = count
-            save()
-        if count < WARN_LIMIT:
-            say("⚠️ %s ওয়ার্নিং %d/%d" % (who, count, WARN_LIMIT))
-        elif run("banChatMember", "🔨 %s %d টি ওয়ার্নিং পেয়ে ব্যান হলো।" % (who, count),
-                 user_id=target):
-            with lock:
-                DB["warns"].pop(key, None)
-                save()
-
-
-# ───────────────────────── updates ─────────────────────────
-def on_update(update):
-    if "callback_query" in update:
-        return on_callback(update["callback_query"])
-    member = update.get("my_chat_member")
-    if member:
-        if member["new_chat_member"]["status"] in ("left", "kicked"):
-            forget_chat(member["chat"]["id"])
-        else:
-            remember_chat(member["chat"])
-        return
-    msg = update.get("channel_post") or update.get("message")
-    if not msg:
-        return
-    chat = msg["chat"]
-    if "migrate_to_chat_id" in msg:  # group upgraded to supergroup
-        with lock:
-            old, new = str(chat["id"]), str(msg["migrate_to_chat_id"])
-            if old in DB["chats"]:
-                DB["chats"][new] = dict(DB["chats"].pop(old), type="supergroup")
-                for a in DB["autos"]:
-                    if old in a["last"]:
-                        a["last"][new] = a["last"].pop(old)
-                save()
-        return
-    if str(msg.get("left_chat_member", {}).get("id")) == str(ME.get("id")):
-        return forget_chat(chat["id"])
-    remember_chat(chat)
-
-    private = chat["type"] == "private"
-    uid = msg.get("from", {}).get("id")
-    admin = is_admin(uid) and "channel_post" not in update
-    cmd, arg = parse_command(msg.get("text"))
-
-    if private:
-        if admin:
-            if msg.get("caption", "").startswith("/restore") and uid in CFG["admins"]:
-                data = download_data(msg.get("document", {}).get("file_id", ""))
-                if data is None:
-                    send(uid, "⚠️ সঠিক data.json ফাইল পাঠান।")
-                else:
-                    apply_data(data)
-                    backup(True)
-                    send(uid, "✅ ডেটা ফিরিয়ে আনা হলো। গ্রুপ/চ্যানেল: %d" % len(DB["chats"]))
-            elif cmd:
-                admin_command(chat["id"], uid, cmd, arg, msg)
-            elif uid in sessions:
-                session_input(uid, msg)
-            else:
-                send(chat["id"], "💎 কমান্ড দেখতে /help")
-        elif cmd == "start":
-            send(chat["id"], PROMO_TEXT, promo_keyboard())
-        return
-
-    if cmd in ("broadcast_all_off", "broadcast_all_on"):
-        if "channel_post" in update or may_moderate(msg, "can_restrict_members"):
-            off = cmd.endswith("_off")
-            with lock:
-                DB["chats"][str(chat["id"])]["muted"] = off
-                save()
-            send(chat["id"], "🔕 এখানে বটের অটো মেসেজ, প্রোমো ও ব্রডকাস্ট বন্ধ।\nচালু করতে /broadcast_all_on"
-                 if off else "🔔 আবার চালু হলো।")
-        else:
-            send(chat["id"], "⛔ শুধু গ্রুপ Admin এটা করতে পারবে।")
-    elif cmd in MOD_RIGHTS and "channel_post" not in update:
-        moderate(msg, cmd, arg)
-    elif cmd and admin:
-        admin_command(chat["id"], uid, cmd, arg, msg)
-    emoji = pick_emoji(msg.get("text") or msg.get("caption"))
-    if emoji:
-        try:
-            react_queue.put_nowait((chat["id"], msg["message_id"], emoji))
-        except queue.Full:
-            stats["fail"] += 1
-
-
-def poller():
-    offset = None
-    while not stop.is_set():
-        res = api("getUpdates", _timeout=40, offset=offset, timeout=30,
-                  allowed_updates=["message", "channel_post", "callback_query", "my_chat_member"])
-        stats["online"] = bool(res.get("ok"))
-        if not res.get("ok"):
-            log.warning("getUpdates: %s", res.get("description"))
-            stop.wait(5)
-            continue
-        for update in res["result"]:
-            offset = update["update_id"] + 1
-            try:
-                on_update(update)
-            except Exception:
-                log.exception("update failed")
-
-
-# ───────────────────────── Render: backup & web ─────────────────────────
-# Render Free wipes local files, so data.json is kept as a pinned file in the owner's inbox.
-BACKUP_NAME = "reaction_bot_backup.json"
-backup_state = {"hash": None, "msg": None}
-backup_lock = threading.Lock()
-
-
-def data_hash():
-    with lock:
-        text = json.dumps(DB, sort_keys=True)
-    return hashlib.sha256(text.encode()).hexdigest()
-
-
-def upload(method, field, fields, content):
-    boundary = "----bot%d" % random.randrange(10 ** 12)
-    body = b""
-    for k, v in fields.items():
-        body += ('--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n'
-                 % (boundary, k, v)).encode()
-    body += ('--%s\r\nContent-Disposition: form-data; name="%s"; filename="%s"\r\n'
-             'Content-Type: application/json\r\n\r\n' % (boundary, field, BACKUP_NAME)).encode()
-    body += content + ("\r\n--%s--\r\n" % boundary).encode()
-    req = urllib.request.Request(
-        "https://api.telegram.org/bot%s/%s" % (CFG["token"], method), body,
-        {"Content-Type": "multipart/form-data; boundary=" + boundary})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return json.load(r)
-    except Exception as e:
-        return {"ok": False, "description": type(e).__name__}
-
-
-def backup(force=False):
-    with backup_lock:
-        digest = data_hash()
-        if not force and digest == backup_state["hash"]:
-            return True
-        with lock:
-            content = json.dumps(DB, ensure_ascii=False).encode()
-        owner = CFG["admins"][0]
-        res = {"ok": False}
-        if backup_state["msg"]:
-            media = json.dumps({"type": "document", "media": "attach://file"})
-            res = upload("editMessageMedia", "file", {
-                "chat_id": owner, "message_id": backup_state["msg"], "media": media}, content)
-        if not res.get("ok"):
-            res = upload("sendDocument", "document",
-                         {"chat_id": owner, "disable_notification": "true"}, content)
-            if res.get("ok"):
-                backup_state["msg"] = res["result"]["message_id"]
-                api("pinChatMessage", chat_id=owner, message_id=backup_state["msg"],
-                    disable_notification=True)
-        if res.get("ok"):
-            backup_state["hash"] = digest
-        else:
-            log.warning("backup: %s", res.get("description"))
-        return bool(res.get("ok"))
-
-
-def download_data(file_id):
-    info = api("getFile", file_id=file_id)
-    if not info.get("ok"):
-        return None
-    url = "https://api.telegram.org/file/bot%s/%s" % (CFG["token"], info["result"]["file_path"])
-    try:
-        with urllib.request.urlopen(url, timeout=30) as r:
-            data = json.load(r)
+        ents = msg.parse_caption_entities(["text_link"])
     except Exception:
-        return None
-    if isinstance(data, dict) and isinstance(data.get("chats"), dict):
-        return data
+        ents = {}
+    other = None
+    for e, text in ents.items():
+        t = unicodedata.normalize("NFKC", text).upper()
+        if "WATCH" in t or "DOWNLOAD" in t:
+            return e.url
+        if other is None and "SNAC" not in t and e.url.rstrip("/") != POWERED_URL.rstrip("/"):
+            other = e.url
+    if other:
+        return other
+    try:
+        for row in msg.reply_markup.inline_keyboard:
+            for b in row:
+                if b.url:
+                    return b.url
+    except AttributeError:
+        pass
     return None
 
 
-def apply_data(data):
-    with lock:
-        write_json(DATA_FILE, data)
-        load_db()
-        save()
+def clean_link(text):
+    t = text.strip()
+    if t.startswith("t.me/"):
+        t = "https://" + t
+    return t if t.startswith(("http://", "https://", "tg://")) and " " not in t else None
 
 
-def restore():
-    res = api("getChat", chat_id=CFG["admins"][0])
-    if not res.get("ok"):
-        if res.get("error_code") == 400:  # owner has not pressed Start yet
-            return
-        sys.exit("backup check failed, retrying")  # never overwrite a backup we cannot read
-    pinned = res["result"].get("pinned_message", {})
-    doc = pinned.get("document", {})
-    if doc.get("file_name") != BACKUP_NAME:
+async def finish(context, pid, link):
+    p = db.get_pending(pid)
+    aid = db.finish(pid, link)
+    await backup_to_group(context, aid)
+    await context.bot.send_message(
+        p["owner"],
+        f"✅ <b>Saved!</b> ID: <code>{aid}</code>\n{summary(p)}\n"
+        f"🔎 Filters: <code>{esc(', '.join(p['filters']))}</code>",
+        parse_mode=ParseMode.HTML)
+    await advance(context, p["owner"])
+
+
+async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not is_admin(uid):
         return
-    data = download_data(doc["file_id"])
-    if data is None:
-        sys.exit("backup download failed, retrying")
-    apply_data(data)
-    backup_state.update(msg=pinned["message_id"], hash=data_hash())
+    m = update.message
+    p = db.active(uid)
+    if not p:
+        await m.reply_text("কোনো পেন্ডিং পোস্ট নেই। চ্যানেলে পোস্ট দাও বা পোস্ট forward করো।")
+        return
+    st, pid = p["status"], p["id"]
+    if st == "ask_title":
+        d = p["data"]; d["title"] = m.text.strip()
+        db.update_pending(pid, data=d)
+        await goto(context, pid, first_step(db.get_pending(pid)))
+    elif st == "ask_type":
+        await m.reply_text("উপরের বাটন থেকে Movie বা Season বেছে নাও।")
+    elif st == "ask_filters":
+        kws = split_filters(m.text)
+        if not kws:
+            await m.reply_text("কমপক্ষে একটা filter নাম দাও।")
+            return
+        db.update_pending(pid, filters=kws)
+        if p["post_link"]:
+            await finish(context, pid, p["post_link"])
+        else:
+            await goto(context, pid, "ask_link")
+    elif st == "ask_link":
+        link = clean_link(m.text)
+        if not link:
+            await m.reply_text("❌ সঠিক লিংক দাও (https:// দিয়ে শুরু)।")
+            return
+        await finish(context, pid, link)
 
 
-def backup_worker():
-    while not stop.wait(30):
-        try:
-            backup()
-        except Exception:
-            log.exception("backup")
+async def admin_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin forwards (or sends) a post to the bot's inbox."""
+    uid = update.effective_user.id
+    m = update.message
+    if not is_admin(uid) or not m.caption:
+        return
+    origin = getattr(m, "forward_origin", None)
+    src_chat = getattr(getattr(origin, "chat", None), "id", None)
+    src_msg = getattr(origin, "message_id", None)
+    # backup group এর কপি forward করলে (Filters লাইন + বাটন থাকে) সরাসরি restore হয়
+    link = extract_link(m)
+    fm = re.search(r"Filters?\s*:\s*(.+)", m.caption)
+    if fm and link:
+        d = parse_caption(m.caption)
+        if d.get("title") and d.get("type"):
+            if not db.exists_same(d["title"], d.get("season"), d.get("movie"), link):
+                db.add_anime(d, m.photo[-1].file_id, link, None, None, split_filters(fm.group(1)))
+                await note_import(context, uid)
+            return
+    ok = await new_pending(context, uid, m.photo[-1].file_id, m.caption, link, src_chat, src_msg)
+    if not ok:
+        await m.reply_text("ℹ️ এই পোস্ট আগেই যোগ করা হয়েছে।")
 
 
-class Health(BaseHTTPRequestHandler):
-    def do_HEAD(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
-        self.end_headers()
-
-    def do_GET(self):
-        self.do_HEAD()
-        self.wfile.write(b"REACTION BOT is running")
-
-    def log_message(self, *args):
-        pass
+async def channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    m = update.channel_post
+    if not m or not m.photo or not m.caption or not ADMINS:
+        return
+    if not db.has_channel(m.chat_id):
+        return
+    await new_pending(context, ADMINS[0], m.photo[-1].file_id, m.caption,
+                      extract_link(m), m.chat_id, m.message_id)
 
 
-def self_ping(url):
-    while not stop.wait(600):
-        try:
-            urllib.request.urlopen(url, timeout=30).close()
-        except Exception as e:
-            log.warning("ping: %s", type(e).__name__)
-
-
-def run_server():
-    server = ThreadingHTTPServer(("0.0.0.0", int(os.environ["PORT"])), Health)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    url = os.environ.get("RENDER_EXTERNAL_URL")
-    if url:
-        threading.Thread(target=self_ping, args=(url,), daemon=True).start()
-    signal.signal(signal.SIGTERM, lambda *a: stop.set())
-    threading.Thread(target=backup_worker, daemon=True).start()
-    print("REACTION BOT is running | chats: %d" % len(DB["chats"]), flush=True)
-    while not stop.wait(1):
-        pass
-    backup()
-
-
-# ───────────────────────── terminal UI ─────────────────────────
-FONT = {
-    "R": ["██▄", "█ █", "██▀", "█▀▄", "█ █"], "E": ["███", "█  ", "██ ", "█  ", "███"],
-    "A": ["▄█▄", "█ █", "███", "█ █", "█ █"], "C": ["███", "█  ", "█  ", "█  ", "███"],
-    "T": ["███", " █ ", " █ ", " █ ", " █ "], "I": ["███", " █ ", " █ ", " █ ", "███"],
-    "O": ["███", "█ █", "█ █", "█ █", "███"], "N": ["█▄ █", "██ █", "█▀██", "█ ██", "█  █"],
-    "B": ["██▄", "█ █", "██▄", "█ █", "██▀"], "0": ["███", "█ █", "█ █", "█ █", "███"],
-    "1": ["▄█ ", " █ ", " █ ", " █ ", "███"], "2": ["███", "  █", "███", "█  ", "███"],
-    "3": ["███", "  █", "███", "  █", "███"], "4": ["█ █", "█ █", "███", "  █", "  █"],
-    "5": ["███", "█  ", "███", "  █", "███"], "6": ["███", "█  ", "███", "█ █", "███"],
-    "7": ["███", "  █", "  █", "  █", "  █"], "8": ["███", "█ █", "███", "█ █", "███"],
-    "9": ["███", "█ █", "███", "  █", "███"], ":": [" ", "▀", " ", "▄", " "],
-}
-SHADES = [231, 195, 123, 87, 51]
-
-
-def big(word, width):
-    out = []
-    for row in range(5):
-        line = " ".join(FONT[c][row] for c in word)
-        out.append("\033[38;5;%dm%s%s" % (SHADES[row], " " * max(0, (width - len(line)) // 2), line))
-    return out
-
-
-def screen(width, height):
-    with lock:
-        chats = list(DB["chats"].values())
-    ch = sum(c["type"] == "channel" for c in chats)
-    cyan, reset = "\033[38;5;87m", "\033[0m"
-
-    def mid(text):
-        return cyan + text.center(width).rstrip()
-
-    lines = [mid("⚚ ─── ✦ ─── ⚚")]
-    lines += big("REACTION", width) + [""] + big("BOT", width)
-    lines += [mid("⚚ R E A C T I O N   B O T ⚚"), "─" * width]
-    lines += big(datetime.now().strftime("%H:%M:%S"), width) + [""]
-    lines += [mid("👥 GROUPS : %d" % (len(chats) - ch)), mid("📢 CHANNELS : %d" % ch)]
-    lines = lines[:max(1, height - 2)]
-    lines += [""] * max(0, height - 1 - len(lines))
-    bar = " %s ON:%d | ✅%d | 🚫%d" % ("🟢" if stats["online"] else "🔴",
-                                      len(chats), stats["ok"], stats["fail"])
-    body = "".join(l + reset + "\033[K\n" for l in lines)
-    return "\033[H" + body + "\033[48;5;17m\033[97m" + bar[:width - 2] + "\033[K" + reset
-
-
-def ui():
-    last_size = None
-    while not stop.is_set():
-        size = shutil.get_terminal_size((48, 30))
-        if size != last_size:
-            sys.stdout.write("\033[2J")
-            last_size = size
-        try:
-            sys.stdout.write(screen(size.columns, size.lines))
-            sys.stdout.flush()
-        except Exception:
-            log.exception("screen")
-        stop.wait(1)
-
-
-# ───────────────────────── main ─────────────────────────
-def main():
-    load_config()
-    load_db()
-    handler = RotatingFileHandler(LOG_FILE, maxBytes=500000, backupCount=1, encoding="utf-8")
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-    log.addHandler(handler)
-    server_mode = "PORT" in os.environ
-    if server_mode:
-        log.addHandler(logging.StreamHandler(sys.stdout))  # show errors in Render Logs
-    log.setLevel(logging.INFO)
-
-    res = api("getMe")
-    if not res.get("ok"):
-        sys.exit("সংযোগ হয়নি: %s\nইন্টারনেট দেখুন। টোকেন ভুল হলে config.json মুছে আবার চালান।"
-                 % res.get("description"))
-    ME.update(res["result"])
-    if server_mode:
-        restore()
-    hold_after_start()
-    api("deleteWebhook")  # polling does not work while a webhook is set
-    stats["online"] = True
-    for target in (poller, react_worker, scheduler):
-        threading.Thread(target=target, daemon=True).start()
-    if server_mode:
-        return run_server()
-    sys.stdout.write("\033[?1049h\033[?25l")
+async def admin_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin(q.from_user.id):
+        await q.answer("Admin only", show_alert=True)
+        return
+    _, act, pid, *rest = q.data.split(":")
+    p = db.get_pending(int(pid))
+    if not p or p["status"] in ("done", "skipped"):
+        await q.answer("এটা আগেই শেষ হয়েছে")
+        return
+    await q.answer()
     try:
-        ui()
-    except KeyboardInterrupt:
+        await q.edit_message_reply_markup(None)
+    except Exception:
         pass
-    finally:
-        stop.set()
-        sys.stdout.write("\033[0m\033[?25h\033[?1049l")
+    pid = p["id"]
+    if act == "skip":
+        db.update_pending(pid, status="skipped")
+        await context.bot.send_message(p["owner"], "⏭ Skip করা হয়েছে।")
+        await advance(context, p["owner"])
+    elif act == "type":
+        d = p["data"]; d["type"] = rest[0]
+        if rest[0] == "movie" and not d.get("movie"):
+            d["movie"] = "01"
+        db.update_pending(pid, data=d)
+        await goto(context, pid, "ask_filters")
+    elif act == "reuse":
+        old = db.find_by_title(p["data"].get("title"))
+        db.update_pending(pid, filters=db.keywords_of(old["id"]))
+        if p["post_link"]:
+            await finish(context, pid, p["post_link"])
+        else:
+            await goto(context, pid, "ask_link")
+    elif act == "uselink" and p["post_link"]:
+        await finish(context, pid, p["post_link"])
+
+
+# ───────────────────────── admin commands ─────────────────────────
+def admin_only(fn):
+    async def wrap(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if update.effective_user and is_admin(update.effective_user.id):
+            await fn(update, context)
+    return wrap
+
+
+@admin_only
+async def add_channel(update, context):
+    if not context.args or not context.args[0].lstrip("-").isdigit():
+        await update.message.reply_text("Usage: /add_channel <channel_id>\nউদাহরণ: /add_channel -1001234567890")
+        return
+    cid = int(context.args[0])
+    db.add_channel(cid)
+    note = ""
+    try:
+        chat = await context.bot.get_chat(cid)
+        note = f"\n📢 {chat.title}"
+    except Exception:
+        note = "\n⚠️ চ্যানেল চেক করতে পারিনি — bot কে ওই চ্যানেলে admin বানিয়েছ তো?"
+    await update.message.reply_text(f"✅ Channel add হয়েছে: {cid}{note}")
+
+
+@admin_only
+async def remove_channel(update, context):
+    if not context.args or not context.args[0].lstrip("-").isdigit():
+        await update.message.reply_text("Usage: /remove_channel <channel_id>")
+        return
+    if int(context.args[0]) in PERM_CHANNELS:
+        await update.message.reply_text("এটা পার্মানেন্ট চ্যানেল, বাদ দেওয়া যাবে না।")
+        return
+    db.remove_channel(int(context.args[0]))
+    await update.message.reply_text("🗑 Channel বাদ দেওয়া হয়েছে।")
+
+
+@admin_only
+async def list_channels(update, context):
+    ch = db.channels()
+    await update.message.reply_text("📢 Channels:\n" + ("\n".join(map(str, ch)) if ch else "কোনোটা নেই"))
+
+
+@admin_only
+async def allow_group(update, context):
+    if update.effective_chat.type == "private":
+        await update.message.reply_text("এই কমান্ড গ্রুপে দাও।")
+        return
+    db.allow_group(update.effective_chat.id)
+    await update.message.reply_text("✅ এই গ্রুপে Anime Search ও Suggest চালু হলো।")
+
+
+@admin_only
+async def disallow_group(update, context):
+    if update.effective_chat.id in PERM_GROUPS:
+        await update.message.reply_text("এটা পার্মানেন্ট গ্রুপ, বন্ধ করা যাবে না।")
+        return
+    db.disallow_group(update.effective_chat.id)
+    await update.message.reply_text("🚫 এই গ্রুপে Anime Search বন্ধ করা হলো।")
+
+
+@admin_only
+async def list_anime(update, context):
+    rows = db.list_anime(25)
+    if not rows:
+        await update.message.reply_text("ডাটাবেস খালি।")
+        return
+    lines = [f"<code>{r['id']}</code> • {esc(r['title'])}" +
+             (f" (S{r['season']})" if r["season"] else " (Movie)" if r["type"] == "movie" else "")
+             for r in rows]
+    await update.message.reply_text(f"📚 মোট: {db.count()}\n\n" + "\n".join(lines) +
+                                    "\n\nমুছতে: /delete <id>", parse_mode=ParseMode.HTML)
+
+
+@admin_only
+async def delete_anime(update, context):
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: /delete <id>")
+        return
+    n = db.delete_anime(int(context.args[0]))
+    await update.message.reply_text("🗑 Deleted." if n else "এই ID পাইনি।")
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user and is_admin(update.effective_user.id):
+        await update.message.reply_text(
+            "👑 <b>Admin Panel</b>\n\n"
+            "/add_channel &lt;id&gt; — চ্যানেল যোগ\n/remove_channel &lt;id&gt;\n/channels — চ্যানেল লিস্ট\n"
+            "/anime_filter_allow — (গ্রুপে) search চালু\n/anime_filter_disallow — (গ্রুপে) বন্ধ\n"
+            "/list — সাম্প্রতিক anime\n/delete &lt;id&gt; — মুছুন\n"
+            "/total — কতগুলো anime আছে\n/backup — backup ফাইল নাও\n/restore — backup ফাইল থেকে ফেরত\n"
+            "/add_admin &lt;id&gt; — নতুন admin (owner)\n/remove_admin &lt;id&gt;\n/admins — admin লিস্ট\n"
+            "/snac_backup_file_group — (গ্রুপে) নতুন anime এর কপি জমা হবে\n"
+            "/snac_backup_file_group_off — (গ্রুপে) বন্ধ\n\n"
+            "পোস্ট forward করলেও যোগ হবে।", parse_mode=ParseMode.HTML)
+    else:
+        await update.message.reply_text("✨ Anime Search Bot — আমাকে অনুমোদিত গ্রুপে anime এর নাম লিখে সার্চ করো।")
+
+
+# ───────────────────────── group search / suggest ─────────────────────────
+async def group_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    m, chat = update.effective_message, update.effective_chat
+    if not m or not m.text or not m.from_user or m.from_user.is_bot:
+        return
+    if not db.group_allowed(chat.id) or len(m.text) > 80:
+        return
+    sug = parse_suggest(m.text)
+    results = [] if sug is not None else db.search(m.text)
+    if sug is None and not results:
+        return
+    now = time.time()
+    if now - _last_use.get(m.from_user.id, 0) < COOLDOWN:
+        return
+    _last_use[m.from_user.id] = now
+
+    if sug is not None:
+        a = db.random_anime(sug)
+        if not a:
+            txt = "😔 এই genre এ কিছু পাওয়া যায়নি।" if sug else "😔 ডাটাবেসে এখনো কিছু নেই।"
+            await m.reply_text(f"<b>{txt}</b>", parse_mode=ParseMode.HTML)
+            return
+        await send_card(context.bot, chat.id, a, m.message_id)
+    elif len(results) == 1:
+        await send_card(context.bot, chat.id, results[0], m.message_id)
+    else:
+        rows = []
+        for a in results:
+            tag = f"S{a['season']}" if a["season"] else "Movie" if a["type"] == "movie" else ""
+            rows.append([(f"🎞 {a['title']} • {tag}".strip(" •"), f"pick:{a['id']}:{m.from_user.id}")])
+        await m.reply_text("<b>🔍 Multiple results found — pick one 👇</b>", parse_mode=ParseMode.HTML,
+                           reply_markup=kb(*rows))
+
+
+async def pick_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    _, aid, uid = q.data.split(":")
+    if q.from_user.id != int(uid):
+        await q.answer("This menu is for the user who searched 🙂", show_alert=True)
+        return
+    a = db.get_anime(int(aid))
+    if not a:
+        await q.answer("Not found")
+        return
+    await q.answer()
+    reply_to = q.message.reply_to_message.message_id if q.message.reply_to_message else None
+    await send_card(context.bot, q.message.chat_id, a, reply_to)
+    try:
+        await q.message.delete()
+    except Exception:
+        pass
+
+
+# ───────────────────────── owner / total / admins ─────────────────────────
+def owner_only(fn):
+    async def wrap(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if update.effective_user and update.effective_user.id in ADMINS:
+            await fn(update, context)
+    return wrap
+
+
+@admin_only
+async def total_cmd(update, context):
+    s = db.stats()
+    bg = db.get_setting(BD_KEY)
+    await update.message.reply_text(
+        "📊 <b>SNAC Anime Stats</b>\n\n"
+        f"🎞 মোট anime: <b>{db.count()}</b>\n"
+        f"🎬 Movie: <b>{s.get('movie', 0)}</b>\n"
+        f"🍿 Season: <b>{s.get('season', 0)}</b>\n\n"
+        f"📢 Channels: {len(db.channels())}\n"
+        f"👥 Allowed groups: {len(db.groups())}\n"
+        f"👑 Admins: {len(set(ADMINS) | EXTRA_ADMINS)}\n"
+        f"💾 Backup group: {'✅ চালু' if bg else '❌ নেই'}",
+        parse_mode=ParseMode.HTML)
+
+
+@owner_only
+async def add_admin_cmd(update, context):
+    m = update.message
+    uid = None
+    if context.args and context.args[0].isdigit():
+        uid = int(context.args[0])
+    elif m.reply_to_message and m.reply_to_message.from_user:
+        uid = m.reply_to_message.from_user.id
+    if not uid:
+        await m.reply_text("Usage: /add_admin <user_id>\nঅথবা তার মেসেজে reply করে /add_admin দাও।")
+        return
+    if uid in ADMINS:
+        await m.reply_text("এই ব্যক্তি আগে থেকেই owner।")
+        return
+    db.add_admin(uid)
+    EXTRA_ADMINS.add(uid)
+    await m.reply_text(f"✅ নতুন admin যোগ হয়েছে: <code>{uid}</code>\nতাকে bot এ /start দিতে বলো।",
+                       parse_mode=ParseMode.HTML)
+
+
+@owner_only
+async def remove_admin_cmd(update, context):
+    m = update.message
+    if not context.args or not context.args[0].isdigit():
+        await m.reply_text("Usage: /remove_admin <user_id>")
+        return
+    uid = int(context.args[0])
+    if uid in ADMINS:
+        await m.reply_text("Owner কে বাদ দেওয়া যায় না।")
+        return
+    db.remove_admin(uid)
+    EXTRA_ADMINS.discard(uid)
+    await m.reply_text("🗑 Admin বাদ দেওয়া হয়েছে।")
+
+
+@admin_only
+async def admins_cmd(update, context):
+    lines = [f"👑 <code>{u}</code> (owner)" for u in ADMINS] + [f"🛡 <code>{u}</code>" for u in sorted(EXTRA_ADMINS)]
+    await update.message.reply_text("<b>Admins</b>\n\n" + "\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+# ───────────────────────── backup / restore ─────────────────────────
+async def send_backup_file(bot, chat_id, caption):
+    data = json.dumps(db.export_all(), ensure_ascii=False, indent=1).encode("utf-8")
+    name = "snac_backup_" + datetime.now(timezone(timedelta(hours=6))).strftime("%Y%m%d_%H%M") + ".json"
+    return await bot.send_document(chat_id, data, filename=name, caption=caption)
+
+
+@admin_only
+async def backup_cmd(update, context):
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("Backup নিতে bot এর inbox এ /backup দাও।")
+        return
+    cap = f"💾 SNAC Backup • {db.count()} anime\nRestore করতে: /restore দিয়ে এই ফাইল পাঠাও।"
+    await send_backup_file(context.bot, update.effective_chat.id, cap)
+    gid = db.get_setting(BD_KEY)
+    if gid:
+        try:
+            msg = await send_backup_file(context.bot, int(gid), cap)
+            await pin_backup(context.bot, int(gid), msg)
+        except Exception as e:
+            log.warning("backup group file failed: %s", e)
+
+
+@admin_only
+async def restore_cmd(update, context):
+    if update.effective_chat.type != "private":
+        return
+    context.bot_data.setdefault("restore", set()).add(update.effective_user.id)
+    await update.message.reply_text(
+        "♻️ <b>Restore চালু</b>\n\nএবার SNAC backup ফাইলটা (<code>snac_backup_...json</code>) এখানে "
+        "পাঠাও বা forward করো। সব anime, channel, group ও admin ফিরে আসবে।\n\n"
+        "💡 backup group এর anime কপিগুলো forward করলেও (এই কমান্ড ছাড়াই) restore হয়।",
+        parse_mode=ParseMode.HTML)
+
+
+async def admin_doc(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid, m = update.effective_user.id, update.message
+    if not is_admin(uid):
+        return
+    if uid not in context.bot_data.get("restore", set()):
+        await m.reply_text("Backup restore করতে আগে /restore লিখো, তারপর ফাইল পাঠাও।")
+        return
+    try:
+        f = await m.document.get_file()
+        data = json.loads(bytes(await f.download_as_bytearray()).decode("utf-8"))
+        if not data.get("snac_backup"):
+            raise ValueError("not a snac backup")
+    except Exception:
+        await m.reply_text("❌ এটা সঠিক SNAC backup ফাইল না।")
+        return
+    added, skipped = db.import_all(data)
+    EXTRA_ADMINS.update(db.admins())
+    seed()
+    context.bot_data["restore"].discard(uid)
+    await m.reply_text(f"✅ <b>Restore সম্পন্ন!</b>\n\n➕ নতুন যোগ: {added}\n⏭ আগে থেকেই ছিল: {skipped}\n"
+                       f"🎞 মোট এখন: {db.count()}", parse_mode=ParseMode.HTML)
+
+
+async def note_import(context, uid):
+    """একসাথে অনেক কপি forward করলে প্রতিটার আলাদা reply না দিয়ে শেষে একটা summary দেয়।"""
+    bd = context.bot_data
+    bd["imp"] = bd.get("imp", 0) + 1
+    bd["imp_stamp"] = time.time()
+    if bd.get("imp_task"):
+        return
+
+    async def run():
+        while time.time() - bd["imp_stamp"] < 4:
+            await asyncio.sleep(1)
+        n, bd["imp"], bd["imp_task"] = bd["imp"], 0, None
+        await context.bot.send_message(uid, f"♻️ {n}টি anime restore হয়েছে। মোট এখন: {db.count()}")
+
+    bd["imp_task"] = asyncio.create_task(run())
+
+
+async def backup_to_group(context, aid):
+    """নতুন anime যোগ হলে backup group এ তার কপি জমা রাখে।"""
+    gid = db.get_setting(BD_KEY)
+    if not gid:
+        return
+    a = db.get_anime(aid)
+    cap = build_caption(a, ICONS, "")[:880] + f"\n\n🔎 Filters: {esc(', '.join(db.keywords_of(aid)))}"
+    try:
+        await context.bot.send_photo(
+            int(gid), a["photo_id"], caption=cap[:1024], parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(WATCH, url=a["link"])]]))
+    except Exception as e:
+        log.warning("backup group copy failed: %s", e)
+
+
+@admin_only
+async def backup_group_on(update, context):
+    if update.effective_chat.type == "private":
+        await update.message.reply_text("এই কমান্ড backup গ্রুপে দাও।")
+        return
+    db.set_setting(BD_KEY, update.effective_chat.id)
+    await update.message.reply_text(
+        "💾 <b>Backup group চালু!</b>\nএখন থেকে নতুন যে anime যোগ হবে তার কপি এখানে জমা হবে।\n\n"
+        "ডাটা হারিয়ে গেলে এই গ্রুপের মেসেজগুলো select করে bot এর inbox এ forward করলেই সব ফিরে আসবে।",
+        parse_mode=ParseMode.HTML)
+
+
+@admin_only
+async def backup_group_off(update, context):
+    db.del_setting(BD_KEY)
+    await update.message.reply_text("🚫 Backup group বন্ধ করা হলো।")
+
+
+async def pin_backup(bot, chat_id, msg):
+    """backup ফাইল গ্রুপে pin করে (আগেরটা unpin হয়)। Bot এর pin করার admin অধিকার লাগবে।"""
+    try:
+        old = db.get_setting(f"pin_{chat_id}")
+        if old:
+            try:
+                await bot.unpin_chat_message(chat_id, message_id=int(old))
+            except Exception:
+                pass
+        await bot.pin_chat_message(chat_id, msg.message_id, disable_notification=True)
+        db.set_setting(f"pin_{chat_id}", msg.message_id)
+    except Exception as e:
+        log.warning("pin failed: %s", e)
+
+
+async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """ওয়েবসাইট থেকে bot বন্ধ থাকলে সব আপডেট থামিয়ে দেয়।"""
+    if not STATE["on"]:
+        raise ApplicationHandlerStop
+
+
+async def daily_backup_loop(app):
+    """প্রতি ২৪ ঘণ্টায় backup ফাইল backup group এ পাঠায় (গ্রুপ না থাকলে owner কে)।"""
+    await asyncio.sleep(30)
+    while True:
+        try:
+            last = float(db.get_setting("last_backup") or 0)
+            if time.time() - last >= 86400 and db.count() > 0 and STATE["on"]:
+                gid = db.get_setting(BD_KEY)
+                target = int(gid) if gid else ADMINS[0]
+                msg = await send_backup_file(app.bot, target, f"Auto Backup (প্রতি ২৪ ঘণ্টা) • {db.count()} anime")
+                await pin_backup(app.bot, target, msg)
+                db.set_setting("last_backup", int(time.time()))
+                log.info("Daily backup sent to %s", target)
+        except Exception as e:
+            log.warning("daily backup failed: %s", e)
+        await asyncio.sleep(600)
+
+
+async def post_init(app):
+    app.bot_data["daily_backup"] = asyncio.create_task(daily_backup_loop(app))
+
+
+def main():
+    if not TOKEN or not ADMINS:
+        raise SystemExit("BOT_TOKEN আর ADMIN_IDS সেট করো (.env ফাইলে)।")
+    keep_alive()
+    app = Application.builder().token(TOKEN).post_init(post_init).build()
+    app.add_handler(TypeHandler(Update, gate), group=-1)
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("add_channel", add_channel))
+    app.add_handler(CommandHandler("remove_channel", remove_channel))
+    app.add_handler(CommandHandler("channels", list_channels))
+    app.add_handler(CommandHandler("anime_filter_allow", allow_group, filters=filters.ChatType.GROUPS))
+    app.add_handler(CommandHandler("anime_filter_disallow", disallow_group, filters=filters.ChatType.GROUPS))
+    app.add_handler(CommandHandler("list", list_anime))
+    app.add_handler(CommandHandler("delete", delete_anime))
+    app.add_handler(CommandHandler(["total", "stats"], total_cmd))
+    app.add_handler(CommandHandler("add_admin", add_admin_cmd))
+    app.add_handler(CommandHandler("remove_admin", remove_admin_cmd))
+    app.add_handler(CommandHandler("admins", admins_cmd))
+    app.add_handler(CommandHandler("backup", backup_cmd))
+    app.add_handler(CommandHandler("restore", restore_cmd))
+    app.add_handler(CommandHandler("snac_backup_file_group", backup_group_on, filters=filters.ChatType.GROUPS))
+    app.add_handler(CommandHandler("snac_backup_file_group_off", backup_group_off, filters=filters.ChatType.GROUPS))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.Document.ALL, admin_doc))
+    app.add_handler(CallbackQueryHandler(admin_cb, pattern=r"^a:"))
+    app.add_handler(CallbackQueryHandler(pick_cb, pattern=r"^pick:"))
+    app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST & filters.PHOTO, channel_post))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.PHOTO, admin_photo))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, admin_text))
+    app.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.TEXT & ~filters.COMMAND, group_text))
+    log.info("Bot started")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
